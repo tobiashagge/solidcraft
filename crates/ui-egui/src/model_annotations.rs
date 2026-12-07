@@ -90,7 +90,9 @@ thread_local! {
     static WORKED: RefCell<Option<(usize, usize, Arc<Worked>)>> = const { RefCell::new(None) };
     /// Each plane's plane when it was last found: a plane that can't be worked out any more stays
     /// there, lost, instead of vanishing with its annotations.
-    static LAST_PLANE: RefCell<std::collections::HashMap<u64, cad_values::Plane>> =
+    /// Keyed by the session (one open design, whatever edits replace its document) and plane id:
+    /// plane ids repeat from one design to the next.
+    static LAST_PLANE: RefCell<std::collections::HashMap<(u64, u64), cad_values::Plane>> =
         RefCell::new(std::collections::HashMap::new());
 }
 
@@ -108,9 +110,9 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     for plane in &doc.annotations.planes {
         let found = doc.annotation_plane_frame(&vals, &state, plane).ok();
         if let Some(frame) = &found {
-            LAST_PLANE.with(|c| c.borrow_mut().insert(plane.id, *frame));
+            LAST_PLANE.with(|c| c.borrow_mut().insert((app.session.uid, plane.id), *frame));
         }
-        let frame = found.or_else(|| LAST_PLANE.with(|c| c.borrow().get(&plane.id).copied()));
+        let frame = found.or_else(|| LAST_PLANE.with(|c| c.borrow().get(&(app.session.uid, plane.id)).copied()));
         let plane_lost = found.is_none() || !matches!(doc.annotation_plane_status(&app.session.model, plane), Status::Ok);
         // The links are found again only on a plane that has some.
         let now = (!plane.sketch.links.is_empty()).then(|| Arc::new(solidcraft_engine::annotation_plane_now(&app.session, plane)));
@@ -185,7 +187,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let t = Tokens::get();
     // The one the GD&T tool edits gives way to the tool's own preview.
     let editing = crate::model_gdt::editing(app);
-    for p in placed(app).iter().filter(|p| !app.session.folder_hidden(&folder_key(p.component)) && Some(p.id) != editing) {
+    for p in placed(app).iter().filter(|p| shown_kind(app, p) && Some(p.id) != editing) {
         let fade = edge_on_fade(proj, &p.plane);
         if fade <= 0.0 {
             continue;
@@ -244,7 +246,7 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(u64, Kind)> 
     placed(app)
         .iter()
         .rev()
-        .filter(|p| !app.session.folder_hidden(&folder_key(p.component)) && edge_on_fade(proj, &p.plane) > 0.0)
+        .filter(|p| shown_kind(app, p) && edge_on_fade(proj, &p.plane) > 0.0)
         .find(|p| screen_rect(p, proj).is_some_and(|r| r.expand(3.0).contains(at)))
         .map(|p| (p.id, p.kind))
 }
@@ -302,15 +304,73 @@ pub(crate) fn folder_key(component: u64) -> String {
     format!("c{component}/annotations")
 }
 
+/// The type filter's kinds (RFC 0025, §5.2): the folder's menu shows or hides each kind on its own.
+pub(crate) const DIMENSIONS: &str = "dimensions";
+pub(crate) const FRAMES: &str = "frames";
+pub(crate) const DATUMS: &str = "datums";
+pub(crate) const NOTES: &str = "notes";
+
+/// Whether the view draws notes: they are design-wide, so the root component's Annotations folder
+/// and its Notes eye show or hide them.
+pub(crate) fn notes_shown(app: &SolveApp) -> bool {
+    !app.session.folder_hidden(&folder_key(0)) && !app.session.folder_hidden(&kind_key(0, NOTES))
+}
+
+/// The key the type filter hides kind `kind` of component `component`'s annotations by.
+pub(crate) fn kind_key(component: u64, kind: &str) -> String {
+    format!("c{component}/annotations/{kind}")
+}
+
+/// Whether `p` is drawn: neither its component's Annotations folder nor its kind is hidden.
+fn shown_kind(app: &SolveApp, p: &Placed) -> bool {
+    let kind = match p.kind {
+        Kind::Frame => FRAMES,
+        Kind::Datum => DATUMS,
+    };
+    !app.session.folder_hidden(&folder_key(p.component)) && !app.session.folder_hidden(&kind_key(p.component, kind))
+}
+
+/// The Annotations folder's menu: show or hide each kind of annotation (dimensions, frames, datums),
+/// one `browser.visibility` step each; then Show/Hide for the whole folder.
+pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit::Item> {
+    use crate::ui_kit::Item;
+    let mut items: Vec<Item> = [
+        (DIMENSIONS, tr!("ui.annotations_show_dimensions"), tr!("ui.annotations_hide_dimensions")),
+        (FRAMES, tr!("ui.annotations_show_frames"), tr!("ui.annotations_hide_frames")),
+        (DATUMS, tr!("ui.annotations_show_datums"), tr!("ui.annotations_hide_datums")),
+        (NOTES, tr!("ui.annotations_show_notes"), tr!("ui.annotations_hide_notes")),
+    ]
+    .into_iter()
+    .map(|(kind, show, hide)| {
+        let key = kind_key(component, kind);
+        let hidden = app.session.folder_hidden(&key);
+        Item::action("browser.visibility", if hidden { show } else { hide }, "eye")
+            .with(serde_json::json!({"tree_folders": [key], "visible": hidden}))
+    })
+    .collect();
+    items.push(Item::sep());
+    items.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(serde_json::json!({"key": folder_key(component)})));
+    items
+}
+
 /// The Annotations folder of component `component` in the Browser, beside its Joints (RFC 0025,
 /// §5.2): shown only when the component has an annotation plane. Each plane is a row with its eye;
 /// under it, its datum features and feature control frames, each marked when what it references is
 /// lost. The folder's eye hides them all.
-pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, component: u64, depth: usize) {
+/// A right-click on the folder's row asks for its menu (the type filter): where, and for what.
+pub(crate) fn browser_rows(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    component: u64,
+    depth: usize,
+) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     let planes: Vec<AnnotationPlane> = app.session.doc.annotations.planes.iter().filter(|p| p.component == component).cloned().collect();
-    if planes.is_empty() || app.tree.search.on() {
-        return;
+    // Notes are design-wide: they sit in the root component's folder.
+    let notes: Vec<(u64, String, bool)> =
+        if component == 0 { app.session.doc.notes.iter().map(|n| (n.id, note_label(&n.text), n.hidden)).collect() } else { Vec::new() };
+    if (planes.is_empty() && notes.is_empty()) || app.tree.search.on() {
+        return None;
     }
     let key = folder_key(component);
     let start_open = crate::browser::rows_start_open(app);
@@ -321,13 +381,15 @@ pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser
         Spec { key: &key, ..Default::default() },
         Row { depth, fold: Some(open), eye: Some(folder_shown), icon: "folder", label: "Annotations", dim: !folder_shown, ..Default::default() },
     );
+    let menu =
+        r.secondary.map(|p| (p, crate::context_menu::Target::Folder { component, folder: "annotations".into(), scope: format!("c{component}") }));
     if r.eye {
         crate::browser::toggle_folder(app, &key);
     } else if r.fold || r.clicked {
         toggle(app, &key, start_open);
     }
     if !open {
-        return;
+        return menu;
     }
     // Marks come from every annotation, shown or not: a hidden plane's lost frame still reads lost.
     let worked = worked(app);
@@ -364,9 +426,11 @@ pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser
         let children = plane
             .datums
             .iter()
-            .map(|d| (d.id, "drawing_datum", format!("[{}]", d.letters)))
-            .chain(plane.frames.iter().map(|f| (f.id, "drawing_gdt", frame_label(f, standard))));
-        for (id, icon, label) in children {
+            .map(|d| (d.id, "drawing_datum", format!("[{}]", d.letters), DATUMS))
+            .chain(plane.frames.iter().map(|f| (f.id, "drawing_gdt", frame_label(f, standard), FRAMES)));
+        for (id, icon, label, kind) in children {
+            // A kind the type filter hides reads faded, as a hidden plane's do.
+            let kind_hidden = app.session.folder_hidden(&kind_key(component, kind));
             let child_key = format!("annotation:{id}");
             let warn = lost(id);
             node_row(
@@ -377,13 +441,81 @@ pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser
                     icon,
                     label: &label,
                     name: true,
-                    dim: plane.hidden || !folder_shown,
+                    dim: plane.hidden || !folder_shown || kind_hidden,
                     status: warn.then_some(crate::ui_kit::Status::Warning),
                     ..Default::default()
                 },
             );
         }
     }
+    notes_rows(app, rows, &notes, depth + 1, folder_shown);
+    menu
+}
+
+/// The Notes group after the planes (RFC 0025, §5.2): each note a row with its eye, so a hidden
+/// note comes back from its row; the group's eye shows or hides them all, as the folder menu's
+/// Notes item does. A click on a note's row selects it, as a click on its callout does.
+fn notes_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, notes: &[(u64, String, bool)], depth: usize, folder_shown: bool) {
+    use crate::browser::{Row, Spec, is_open, node_row, toggle};
+    if notes.is_empty() {
+        return;
+    }
+    let key = kind_key(0, NOTES);
+    let open = is_open(app, &key, true);
+    let shown = !app.session.folder_hidden(&key);
+    let r = node_row(
+        rows,
+        Spec { key: &key, ..Default::default() },
+        Row {
+            depth,
+            fold: Some(open),
+            eye: Some(shown),
+            icon: "folder",
+            label: tr!("ui.annotations_notes"),
+            dim: !shown || !folder_shown,
+            ..Default::default()
+        },
+    );
+    if r.eye {
+        let _ = app.run("browser.visibility", serde_json::json!({"tree_folders": [key], "visible": !shown}));
+    } else if r.fold || r.clicked {
+        toggle(app, &key, true);
+    }
+    if !open {
+        return;
+    }
+    for (id, label, hidden) in notes {
+        let row_key = format!("note:{id}");
+        let r = node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                eye: Some(!hidden),
+                icon: "drawing_note",
+                label,
+                name: true,
+                selected: app.viewport.notes.selected == Some(*id),
+                dim: *hidden || !shown || !folder_shown,
+                ..Default::default()
+            },
+        );
+        if r.eye {
+            let _ = app.run("note.update", serde_json::json!({"note": id, "hidden": !hidden}));
+        } else if r.clicked {
+            crate::model_notes::select(app, Some(*id));
+        }
+    }
+}
+
+/// A note's row: its first line, cut short.
+fn note_label(text: &str) -> String {
+    let first = text.lines().next().unwrap_or_default().trim();
+    let mut label: String = first.chars().take(40).collect();
+    if first.chars().count() > 40 || text.trim().lines().count() > 1 {
+        label.push('…');
+    }
+    label
 }
 
 /// A frame's row: its characteristic's name, then its tolerance and datums as the frame reads
@@ -407,7 +539,8 @@ pub(crate) fn draw_dims(app: &SolveApp, painter: &egui::Painter, proj: &Proj, dr
     for view in worked(app).planes.iter() {
         let Some(p) = app.session.doc.annotations.plane(view.id) else { continue };
         let Some(plane) = &view.plane else { continue };
-        if p.hidden || app.session.folder_hidden(&folder_key(p.component)) || p.sketch.constraints.is_empty() {
+        let hidden = |key: String| app.session.folder_hidden(&key);
+        if p.hidden || hidden(folder_key(p.component)) || hidden(kind_key(p.component, DIMENSIONS)) || p.sketch.constraints.is_empty() {
             continue;
         }
         // Where the model has it now; a dimension whose geometry is gone stays where it was, in
