@@ -86,6 +86,11 @@ pub fn delete_selection(app: &mut SolveApp) {
     if crate::dialogs_frame::remove_picked(app) {
         return;
     }
+    // The keys reach here only while no field has the keyboard: a frame or datum open in its tool
+    // goes as a selected item does.
+    if crate::model_gdt::delete_editing(app, false) {
+        return;
+    }
     if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) || crate::model_notes::delete_selected(app) {
         return;
     }
