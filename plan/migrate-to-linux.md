@@ -45,21 +45,33 @@ gh auth login --hostname github.com --git-protocol https --web
 gh auth status
 ```
 
-Clone the branch into the Linux filesystem, then open it in VS Code:
+Clone the repository without `--single-branch` so Git fetches the PR branch as well as the migration
+branch. Then check out the migration snapshot and open it in VS Code:
 
 ```sh
 mkdir -p ~/src
 cd ~/src
-git clone --single-branch --branch migrate-to-linux \
-  https://github.com/tobiashagge/solidcraft.git solidcraft
+git clone https://github.com/tobiashagge/solidcraft.git solidcraft
 cd solidcraft
+git switch migrate-to-linux
 code .
 git status --short --branch
 ```
 
-The checkout contains the current PR work and the transferred `plan/` files. The existing `plan/`
-ignore rule remains in place, so these already tracked files are preserved but newly created plan
-files remain ignored unless added explicitly.
+The migration branch contains the current PR work and the transferred `plan/` files. The original
+PR branch is also fetched as `origin/claim-27765`. It predates the local main merge captured by the
+migration branch.
+
+The migration branch includes `plan/`, so do not use its head as the PR head. Its parent commit
+`644f312b1e` contains the current code state without the plan files. To start a clean code branch
+from that state, use:
+
+```sh
+git switch -c continue-pr-27771 644f312b1e
+```
+
+The existing `plan/` ignore rule remains in place. The tracked plan files are present on
+`migrate-to-linux`; new plan files remain ignored unless added explicitly.
 
 ## Build and resume PR work
 
